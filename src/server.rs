@@ -249,6 +249,14 @@ fn summary_line(s: &Summary, r: &MessageRef) -> String {
     )
 }
 
+fn skipped_note(skipped: &[String]) -> String {
+    if skipped.is_empty() {
+        String::new()
+    } else {
+        format!("(could not open, so not searched: {})\n", skipped.join(", "))
+    }
+}
+
 fn withheld_note(n: usize) -> String {
     if n == 0 {
         String::new()
@@ -378,7 +386,11 @@ impl<S: MailStore> ProtonServer<S> {
             .mailboxes()
             .await?
             .into_iter()
-            .filter(|b| policy::is_allowed(&b.name, &b.attributes) && policy::is_default_search_target(&b.name))
+            .filter(|b| {
+                policy::is_allowed(&b.name, &b.attributes)
+                    && policy::is_default_search_target(&b.name)
+                    && !b.attributes.iter().any(|a| a.eq_ignore_ascii_case("\\Noselect"))
+            })
             .map(|b| b.name)
             .collect())
     }
@@ -386,12 +398,23 @@ impl<S: MailStore> ProtonServer<S> {
     /// Every match across `targets`, with the read rules applied: label and Starred copies of
     /// Spam/Trash mail (or unverifiable ones) are withheld, and each message appears once,
     /// preferring its real folder over a label. Returns the hits and how many were withheld.
-    async fn collect(&self, targets: &[String], query: &SearchQuery) -> Result<(Vec<Hit>, usize), String> {
+    ///
+    /// When searching several mailboxes, one that can't be opened is skipped and named in
+    /// `skipped` rather than failing the whole search.
+    async fn collect(&self, targets: &[String], query: &SearchQuery) -> Result<(Vec<Hit>, usize, Vec<String>), String> {
         let mut hits = Vec::new();
         let mut withheld = 0;
+        let mut skipped = Vec::new();
         let mut to_check: Vec<String> = Vec::new();
         for mailbox in targets {
-            let index = self.store.search_index(mailbox, query).await.map_err(|e| e.to_string())?;
+            let index = match self.store.search_index(mailbox, query).await {
+                Ok(i) => i,
+                Err(e) if targets.len() > 1 && !e.to_string().contains("could not read") => {
+                    skipped.push(mailbox.clone());
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
+            };
             let check = policy::needs_location_check(mailbox);
             for entry in index.entries {
                 if check {
@@ -417,7 +440,7 @@ impl<S: MailStore> ProtonServer<S> {
         hits.sort_by_key(|h| policy::needs_location_check(&h.mailbox));
         let mut seen = HashSet::new();
         hits.retain(|h| h.entry.message_id.as_ref().is_none_or(|id| seen.insert(id.clone())));
-        Ok((hits, withheld))
+        Ok((hits, withheld, skipped))
     }
 
     /// Summaries for `hits`, in the same order.
@@ -512,7 +535,7 @@ impl<S: MailStore> ProtonServer<S> {
             }
         };
 
-        let (mut hits, withheld) = try_tool!(self.collect(&targets, &query).await);
+        let (mut hits, withheld, skipped) = try_tool!(self.collect(&targets, &query).await);
         hits.sort_by(|a, b| b.entry.arrived.cmp(&a.entry.arrived).then(b.entry.uid.cmp(&a.entry.uid)));
         let total = hits.len();
         let page: Vec<&Hit> = hits.iter().skip(offset).take(limit).collect();
@@ -531,6 +554,7 @@ impl<S: MailStore> ProtonServer<S> {
             out.push_str(&summary_line(s, r));
         }
         out.push_str(&withheld_note(withheld));
+        out.push_str(&skipped_note(&skipped));
         if offset + page.len() < total {
             out.push_str(&format!("More results: call search_messages again with offset={}.\n", offset + page.len()));
         }
@@ -550,12 +574,12 @@ impl<S: MailStore> ProtonServer<S> {
             }
         }
         let targets = try_tool!(self.default_targets().await);
-        let (mut hits, mut withheld) = (Vec::new(), 0);
+        let (mut hits, mut withheld, mut skipped) = (Vec::new(), 0, Vec::new());
         if !ids.is_empty() {
             // Each round finds replies to the messages found so far.
             for _ in 0..3 {
                 let query = SearchQuery { thread_ids: ids.iter().take(MAX_THREAD_IDS).cloned().collect(), ..Default::default() };
-                (hits, withheld) = try_tool!(self.collect(&targets, &query).await);
+                (hits, withheld, skipped) = try_tool!(self.collect(&targets, &query).await);
                 let before = ids.len();
                 for id in hits.iter().filter_map(|h| h.entry.message_id.clone()) {
                     if !ids.contains(&id) {
@@ -619,6 +643,7 @@ impl<S: MailStore> ProtonServer<S> {
             }
         }
         out.push_str(&withheld_note(withheld));
+        out.push_str(&skipped_note(&skipped));
 
         let mut result = String::new();
         if !hidden_in.is_empty() {

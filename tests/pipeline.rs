@@ -544,3 +544,26 @@ async fn forged_or_failed_authentication_never_unlocks_save_all() {
     assert_eq!(asked.len(), 4, "every save asked");
     assert!(asked.iter().all(|a| a.verified_sender.is_none()));
 }
+
+#[tokio::test]
+async fn one_unopenable_mailbox_does_not_sink_a_search() {
+    let h = with_boxes(
+        vec![
+            mb("INBOX", &[], vec![m(1, plain("a@x", "a@x.com", "Hello", "Mon, 14 Dec 2026 10:00:00 +0000", "hi"))]),
+            mb("Labels/Broken", &[], vec![]),
+            mb("Labels", &["\\Noselect"], vec![]),
+        ],
+        Decision::Denied,
+    )
+    .await;
+    let r = h.call("search_messages", json!({})).await;
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.text.contains("1 match(es)") && r.text.contains("not searched: Labels/Broken"), "{}", r.text);
+    assert!(!h.store.searched.lock().unwrap().iter().any(|m| m == "Labels"), "\\Noselect is never searched");
+
+    let thread = h.call("get_thread", json!({ "id": "100.1@INBOX" })).await;
+    assert!(!thread.is_error, "{}", thread.text);
+
+    let named = h.call("search_messages", json!({ "mailbox": "Labels/Broken" })).await;
+    assert!(named.is_error, "a named mailbox that fails is still an error");
+}

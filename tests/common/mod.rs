@@ -172,6 +172,9 @@ impl MailStore for FakeStore {
 
     async fn search_index(&self, mailbox: &str, q: &SearchQuery) -> Result<SearchIndex> {
         self.searched.lock().unwrap().push(mailbox.to_string());
+        if mailbox.contains("Broken") {
+            bail!("NO no such mailbox");
+        }
         self.with_box(mailbox, |b| {
             let entries = b
                 .messages
