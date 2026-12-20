@@ -1,7 +1,8 @@
 //! Saving attachments safely. Each step can stop the next:
 //!   1. write the file to a private temp folder;
 //!   2. scan it with ClamAV, deleting it if infected;
-//!   3. ask you in a macOS dialog, which Claude can't see or click;
+//!   3. ask you in a macOS dialog, which Claude can't see or click, unless you already chose
+//!      "Save All from Sender" for this verified sender since Claude started;
 //!   4. if you click Save, copy it to Downloads, not executable, marked as downloaded.
 
 use std::fs;
@@ -26,6 +27,8 @@ pub trait Scanner: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Decision {
     Approved,
+    /// Save this, and later attachments from the same verified sender, until Claude restarts.
+    ApprovedSender,
     Denied,
     TimedOut,
 }
@@ -39,6 +42,8 @@ pub struct ApprovalRequest {
     pub content_type: String,
     pub size: String,
     pub scan: String,
+    /// Set when "Save All from Sender" may be offered: the sender Proton verified.
+    pub verified_sender: Option<String>,
 }
 
 pub trait Approver: Send + Sync {
@@ -100,8 +105,14 @@ const DIALOG_SCRIPT: &str = r#"on run argv
         "Size: " & item 5 of argv & return & ¬
         "Virus scan: " & item 6 of argv & return & return & ¬
         "Only save it if you expected this file from this sender."
+    set choices to {"Don't Save", "Save"}
+    if item 7 of argv is not "" then
+        set msg to msg & return & return & "Proton verified this email really came from " & item 7 of argv & ¬
+            ". \"Save All from Sender\" also saves their later attachments without asking, until Claude restarts. Each is still virus-scanned."
+        set choices to {"Don't Save", "Save", "Save All from Sender"}
+    end if
     try
-        set r to display dialog msg with title "Bridge Mail MCP" buttons {"Don't Save", "Save"} ¬
+        set r to display dialog msg with title "Bridge Mail MCP" buttons choices ¬
             default button "Don't Save" cancel button "Don't Save" with icon caution giving up after 120
         if gave up of r then return "timeout"
         return button returned of r
@@ -126,12 +137,14 @@ pub fn dialog_args(req: &ApprovalRequest) -> Vec<String> {
         dialog_field(&req.content_type, 80),
         dialog_field(&req.size, 40),
         dialog_field(&req.scan, 120),
+        dialog_field(req.verified_sender.as_deref().unwrap_or(""), 120),
     ]
 }
 
 pub fn interpret_dialog(stdout: &str) -> Decision {
     match stdout.trim() {
         "Save" => Decision::Approved,
+        "Save All from Sender" => Decision::ApprovedSender,
         "timeout" => Decision::TimedOut,
         _ => Decision::Denied,
     }
@@ -202,7 +215,9 @@ fn mark_quarantined(path: &Path) {
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
-    Saved { path: PathBuf, scan: String },
+    /// `remember_sender`: you chose "Save All from Sender". `auto`: saved without asking,
+    /// because you already chose that for this sender.
+    Saved { path: PathBuf, scan: String, remember_sender: bool, auto: bool },
     Denied,
     TimedOut,
     Infected { signature: String },
@@ -215,6 +230,10 @@ pub struct SaveContext<'a> {
     pub scanner: Option<&'a dyn Scanner>,
     pub allow_unscanned: bool,
     pub approver: &'a dyn Approver,
+    /// The sender, if Proton verified it (DMARC).
+    pub verified_sender: Option<&'a str>,
+    /// You already chose "Save All from Sender" for this verified sender.
+    pub sender_approved: bool,
 }
 
 pub fn process_attachment(info: &AttachmentInfo, bytes: &[u8], ctx: &SaveContext<'_>) -> Result<Outcome, String> {
@@ -241,18 +260,26 @@ pub fn process_attachment(info: &AttachmentInfo, bytes: &[u8], ctx: &SaveContext
         None => "NOT SCANNED (ClamAV not installed)".to_string(),
     };
 
-    let request = ApprovalRequest {
-        sender: ctx.sender.to_string(),
-        subject: ctx.subject.to_string(),
-        filename: name.clone(),
-        content_type: info.content_type.clone(),
-        size: human_size(bytes.len()),
-        scan: scan.clone(),
-    };
-    match ctx.approver.ask(&request)? {
-        Decision::Denied => return Ok(Outcome::Denied),
-        Decision::TimedOut => return Ok(Outcome::TimedOut),
-        Decision::Approved => {}
+    // Sender-wide approval needs both a verified sender and a real scan.
+    let verified = ctx.verified_sender.filter(|_| ctx.scanner.is_some());
+    let auto = ctx.sender_approved && verified.is_some();
+    let mut remember_sender = false;
+    if !auto {
+        let request = ApprovalRequest {
+            sender: ctx.sender.to_string(),
+            subject: ctx.subject.to_string(),
+            filename: name.clone(),
+            content_type: info.content_type.clone(),
+            size: human_size(bytes.len()),
+            scan: scan.clone(),
+            verified_sender: verified.map(str::to_string),
+        };
+        match ctx.approver.ask(&request)? {
+            Decision::Denied => return Ok(Outcome::Denied),
+            Decision::TimedOut => return Ok(Outcome::TimedOut),
+            Decision::Approved => {}
+            Decision::ApprovedSender => remember_sender = verified.is_some(),
+        }
     }
 
     fs::create_dir_all(ctx.download_dir).map_err(|e| e.to_string())?;
@@ -261,7 +288,7 @@ pub fn process_attachment(info: &AttachmentInfo, bytes: &[u8], ctx: &SaveContext
     fs::copy(&staged, &dest).map_err(|e| e.to_string())?;
     fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)).map_err(|e| e.to_string())?;
     mark_quarantined(&dest);
-    Ok(Outcome::Saved { path: dest, scan })
+    Ok(Outcome::Saved { path: dest, scan, remember_sender, auto })
 }
 
 #[cfg(test)]
@@ -298,7 +325,16 @@ mod tests {
     }
 
     fn ctx<'a>(dir: &'a Path, scanner: Option<&'a dyn Scanner>, approver: &'a dyn Approver) -> SaveContext<'a> {
-        SaveContext { sender: "Ada <ada@example.com>", subject: "Report", download_dir: dir, scanner, allow_unscanned: false, approver }
+        SaveContext {
+            sender: "Ada <ada@example.com>",
+            subject: "Report",
+            download_dir: dir,
+            scanner,
+            allow_unscanned: false,
+            approver,
+            verified_sender: None,
+            sender_approved: false,
+        }
     }
 
     #[test]
@@ -307,7 +343,8 @@ mod tests {
         let scanner = FixedScanner(Ok(ScanVerdict::Clean));
         let approver = RecordingApprover::new(Decision::Approved);
         let out = process_attachment(&info("r.pdf"), b"pdf", &ctx(dir.path(), Some(&scanner), &approver)).unwrap();
-        let Outcome::Saved { path, scan } = out else { panic!("expected Saved, got {out:?}") };
+        let Outcome::Saved { path, scan, remember_sender, auto } = out else { panic!("expected Saved, got {out:?}") };
+        assert!(!remember_sender && !auto);
         assert_eq!(path, dir.path().join("r.pdf"));
         assert_eq!(fs::read(&path).unwrap(), b"pdf");
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
@@ -319,6 +356,62 @@ mod tests {
         assert_eq!(seen[0].sender, "Ada <ada@example.com>");
         assert_eq!(seen[0].filename, "r.pdf");
         assert_eq!(seen[0].size, "3 bytes");
+        assert_eq!(seen[0].verified_sender, None, "no sender-wide option for unverified senders");
+    }
+
+    #[test]
+    fn verified_sender_is_offered_save_all_and_it_is_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = FixedScanner(Ok(ScanVerdict::Clean));
+        let approver = RecordingApprover::new(Decision::ApprovedSender);
+        let mut c = ctx(dir.path(), Some(&scanner), &approver);
+        c.verified_sender = Some("ada@example.com");
+        let out = process_attachment(&info("r.pdf"), b"pdf", &c).unwrap();
+        assert!(matches!(out, Outcome::Saved { remember_sender: true, auto: false, .. }), "{out:?}");
+        assert_eq!(approver.seen.lock().unwrap()[0].verified_sender.as_deref(), Some("ada@example.com"));
+    }
+
+    #[test]
+    fn approved_verified_sender_skips_the_dialog_but_not_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let approver = RecordingApprover::new(Decision::Denied);
+        let clean = FixedScanner(Ok(ScanVerdict::Clean));
+        let mut c = ctx(dir.path(), Some(&clean), &approver);
+        c.verified_sender = Some("ada@example.com");
+        c.sender_approved = true;
+        let out = process_attachment(&info("r.pdf"), b"pdf", &c).unwrap();
+        assert!(matches!(out, Outcome::Saved { auto: true, .. }), "{out:?}");
+        assert!(approver.seen.lock().unwrap().is_empty());
+
+        let infected = FixedScanner(Ok(ScanVerdict::Infected("Eicar".into())));
+        c.scanner = Some(&infected);
+        let out = process_attachment(&info("r2.pdf"), b"pdf", &c).unwrap();
+        assert!(matches!(out, Outcome::Infected { .. }));
+        assert!(!dir.path().join("r2.pdf").exists());
+    }
+
+    #[test]
+    fn sender_wide_approval_needs_verification_and_a_scanner() {
+        let dir = tempfile::tempdir().unwrap();
+        let approver = RecordingApprover::new(Decision::ApprovedSender);
+        let scanner = FixedScanner(Ok(ScanVerdict::Clean));
+
+        // Previously approved but this email isn't verified: ask, and don't remember.
+        let mut c = ctx(dir.path(), Some(&scanner), &approver);
+        c.sender_approved = true;
+        let out = process_attachment(&info("a.pdf"), b"pdf", &c).unwrap();
+        assert!(matches!(out, Outcome::Saved { remember_sender: false, auto: false, .. }), "{out:?}");
+
+        // Verified but unscanned: never offered, never automatic.
+        let mut c = ctx(dir.path(), None, &approver);
+        c.allow_unscanned = true;
+        c.verified_sender = Some("ada@example.com");
+        c.sender_approved = true;
+        let out = process_attachment(&info("b.pdf"), b"pdf", &c).unwrap();
+        assert!(matches!(out, Outcome::Saved { remember_sender: false, auto: false, .. }), "{out:?}");
+        let seen = approver.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|r| r.verified_sender.is_none()));
     }
 
     #[test]
@@ -412,7 +505,8 @@ mod tests {
     fn dialog_answers_are_interpreted_conservatively() {
         assert_eq!(interpret_dialog("Save\n"), Decision::Approved);
         assert_eq!(interpret_dialog("timeout"), Decision::TimedOut);
-        for other in ["Don't Save", "", "save", "Save please"] {
+        assert_eq!(interpret_dialog("Save All from Sender\n"), Decision::ApprovedSender);
+        for other in ["Don't Save", "", "save", "Save please", "save all from sender"] {
             assert_eq!(interpret_dialog(other), Decision::Denied, "{other:?}");
         }
     }
@@ -426,9 +520,11 @@ mod tests {
             content_type: "application/pdf".into(),
             size: "1 KB".into(),
             scan: "clean".into(),
+            verified_sender: None,
         };
         let args = dialog_args(&req);
-        assert_eq!(args.len(), 6);
+        assert_eq!(args.len(), 7);
+        assert_eq!(args[6], "");
         assert!(!args[0].contains('\n'));
         assert_eq!(args[1].chars().count(), 121);
     }

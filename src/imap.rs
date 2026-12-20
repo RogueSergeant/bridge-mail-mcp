@@ -25,13 +25,23 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::policy::{self, DRAFTS};
-use crate::store::{Listing, MailStore, MailboxInfo, SearchQuery, Summary, imap_quote, search_criteria, summary_from_headers, window};
+use crate::store::{
+    IndexEntry, Listing, MailStore, MailboxInfo, SearchIndex, SearchQuery, Summary, any_of, header_has_attachment,
+    imap_quote, search_criteria, summary_from_headers, window,
+};
 
 type ImapSession = Session<TlsStream<TcpStream>>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const OP_TIMEOUT: Duration = Duration::from_secs(120);
 const SUMMARY_QUERY: &str = "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])";
+/// UIDs per FETCH, to keep command lines short.
+const FETCH_CHUNK: usize = 500;
+
+fn header_message_id(header: &[u8]) -> Option<String> {
+    let id = mail_parser::MessageParser::default().parse_headers(header)?.message_id()?.trim().to_string();
+    (!id.is_empty()).then_some(id)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -194,12 +204,23 @@ macro_rules! with_session {
                     if is_connection_error(&e) {
                         *guard = None;
                     }
-                    break Err(e);
+                    break Err(tidy(e));
                 }
                 ok => break ok,
             }
         }
     }};
+}
+
+/// Library errors can quote the raw server response, which contains email data. Never
+/// pass that on.
+fn tidy(e: anyhow::Error) -> anyhow::Error {
+    let text = format!("{e:#}");
+    if text.contains("during parsing") || text.contains("input: [") || text.len() > 400 {
+        anyhow!("Bridge sent a response this server could not read")
+    } else {
+        e
+    }
 }
 
 fn is_connection_error(e: &anyhow::Error) -> bool {
@@ -228,7 +249,7 @@ impl ImapStore {
     }
 
     /// Message summaries, newest first.
-    async fn summaries(s: &mut ImapSession, set: &str, by_uid: bool) -> Result<Vec<Summary>> {
+    async fn fetch_summaries(s: &mut ImapSession, set: &str, by_uid: bool) -> Result<Vec<Summary>> {
         let mut out = Vec::new();
         {
             let fetches: Vec<_> = if by_uid {
@@ -300,7 +321,7 @@ impl MailStore for ImapStore {
                 let found: Vec<u32> = s.uid_search("UNSEEN").await?.into_iter().collect();
                 let total = found.len() as u32;
                 let uids = window(found, offset, limit);
-                let items = if uids.is_empty() { vec![] } else { Self::summaries(s, &Self::uid_set(&uids), true).await? };
+                let items = if uids.is_empty() { vec![] } else { Self::fetch_summaries(s, &Self::uid_set(&uids), true).await? };
                 return Ok(Listing { uid_validity, total, items });
             }
             let total = mbox.exists;
@@ -309,20 +330,53 @@ impl MailStore for ImapStore {
             }
             let end = total - offset;
             let start = end.saturating_sub(limit.saturating_sub(1)).max(1);
-            let items = Self::summaries(s, &format!("{start}:{end}"), false).await?;
+            let items = Self::fetch_summaries(s, &format!("{start}:{end}"), false).await?;
             Ok(Listing { uid_validity, total, items })
         })
     }
 
-    async fn search(&self, mailbox: &str, query: &SearchQuery, limit: u32) -> Result<Listing> {
+    async fn search_index(&self, mailbox: &str, query: &SearchQuery) -> Result<SearchIndex> {
         let criteria = search_criteria(query)?;
+        // Plain header lines, not ENVELOPE or BODYSTRUCTURE: the IMAP library can't parse
+        // some of Bridge's versions of those.
+        let items = "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID CONTENT-TYPE)])";
         with_session!(self, |s| {
             let mbox = s.examine(mailbox).await?;
+            let uid_validity = mbox.uid_validity.unwrap_or(0);
             let found: Vec<u32> = s.uid_search(&criteria).await?.into_iter().collect();
-            let total = found.len() as u32;
-            let uids = window(found, 0, limit);
-            let items = if uids.is_empty() { vec![] } else { Self::summaries(s, &Self::uid_set(&uids), true).await? };
-            Ok(Listing { uid_validity: mbox.uid_validity.unwrap_or(0), total, items })
+            let mut entries = Vec::with_capacity(found.len());
+            for chunk in found.chunks(FETCH_CHUNK) {
+                let fetches: Vec<_> = s.uid_fetch(Self::uid_set(chunk), items).await?.try_collect().await?;
+                for f in fetches {
+                    let Some(uid) = f.uid else { continue };
+                    let header = f.header().unwrap_or_default();
+                    if let Some(want) = query.has_attachment
+                        && header_has_attachment(header) != want
+                    {
+                        continue;
+                    }
+                    entries.push(IndexEntry {
+                        uid,
+                        arrived: f.internal_date().map(|d| d.timestamp()).unwrap_or(0),
+                        message_id: header_message_id(header),
+                    });
+                }
+            }
+            Ok(SearchIndex { uid_validity, entries })
+        })
+    }
+
+    async fn summaries(&self, mailbox: &str, uid_validity: u32, uids: &[u32]) -> Result<Vec<Summary>> {
+        with_session!(self, |s| {
+            let mbox = s.examine(mailbox).await?;
+            if mbox.uid_validity.unwrap_or(0) != uid_validity {
+                bail!("{mailbox} was renumbered by the server during the search. Search again.");
+            }
+            let mut out = Vec::new();
+            for chunk in uids.chunks(FETCH_CHUNK) {
+                out.extend(Self::fetch_summaries(s, &Self::uid_set(chunk), true).await?);
+            }
+            Ok(out)
         })
     }
 
@@ -342,16 +396,28 @@ impl MailStore for ImapStore {
     }
 
     async fn present_message_ids(&self, mailbox: &str, ids: &[String]) -> Result<HashSet<String>> {
+        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
         with_session!(self, |s| {
             let mut present = HashSet::new();
             let mbox = s.examine(mailbox).await?;
             if mbox.exists == 0 {
                 return Ok(present);
             }
-            for id in ids {
-                let found = s.uid_search(format!("HEADER Message-ID {}", imap_quote(id)?)).await?;
-                if !found.is_empty() {
-                    present.insert(id.clone());
+            for batch in ids.chunks(20) {
+                let terms: Result<Vec<String>> =
+                    batch.iter().map(|id| Ok(format!("HEADER Message-ID {}", imap_quote(id)?))).collect();
+                let found: Vec<u32> = s.uid_search(any_of(&terms?)).await?.into_iter().collect();
+                if found.is_empty() {
+                    continue;
+                }
+                // SEARCH matches substrings, so confirm exact ids.
+                let fetches: Vec<_> =
+                    s.uid_fetch(Self::uid_set(&found), "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])").await?.try_collect().await?;
+                for f in fetches {
+                    let id = header_message_id(f.header().unwrap_or_default());
+                    if let Some(id) = id.filter(|id| wanted.contains(id.as_str())) {
+                        present.insert(id);
+                    }
                 }
             }
             Ok(present)
@@ -373,6 +439,20 @@ mod tests {
     #[test]
     fn fingerprint_is_lowercase_sha256_hex() {
         assert_eq!(fingerprint(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn errors_never_carry_raw_server_data() {
+        let raw = anyhow!("io: Error {{ input: [42, 32] }} during parsing of \"* 1 FETCH (ENVELOPE (\"secret\"))\"");
+        assert_eq!(tidy(raw).to_string(), "Bridge sent a response this server could not read");
+        assert_eq!(tidy(anyhow!("NO mailbox missing")).to_string(), "NO mailbox missing");
+    }
+
+    #[test]
+    fn message_ids_come_from_the_header_without_brackets() {
+        assert_eq!(header_message_id(b"Message-ID: <a@b>\r\n\r\n").as_deref(), Some("a@b"));
+        assert_eq!(header_message_id(b"Message-Id:\r\n <a@b>\r\n\r\n").as_deref(), Some("a@b"), "folded");
+        assert_eq!(header_message_id(b"Subject: x\r\n\r\n"), None);
     }
 
     #[test]

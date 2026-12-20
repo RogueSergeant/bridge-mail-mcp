@@ -11,7 +11,8 @@ use bridge_mail_mcp::imap::{self, ImapSettings, ImapStore, Security};
 use bridge_mail_mcp::policy;
 use bridge_mail_mcp::safety::{ClamScan, DialogApprover, Scanner};
 use bridge_mail_mcp::server::{ProtonServer, Settings};
-use bridge_mail_mcp::store::MailStore;
+use bridge_mail_mcp::message;
+use bridge_mail_mcp::store::{MailStore, SearchQuery};
 
 const USAGE: &str = "usage: bridge-mail-mcp [serve|setup|connect-claude|check]
   serve           run the MCP server (Claude Desktop starts this)
@@ -171,6 +172,69 @@ async fn live_checks(store: &ImapStore, report: &mut impl FnMut(bool, &str)) {
             None => println!("skip Message-ID search check: INBOX is empty"),
         },
         Err(e) => report(false, &format!("listing INBOX: {e:#}")),
+    }
+
+    if let Ok(l) = store.list_messages("INBOX", 1, 0, false).await
+        && let Some(id) = l.items.first().and_then(|s| s.message_id.clone())
+    {
+        let q = SearchQuery { thread_ids: vec![id.clone()], ..Default::default() };
+        let found = store.search_index("INBOX", &q).await;
+        report(
+            matches!(&found, Ok(i) if i.entries.iter().any(|e| e.message_id.as_deref() == Some(id.as_str()))),
+            "Bridge supports conversation search (get_thread)",
+        );
+    }
+
+    match store.search_index("INBOX", &SearchQuery::default()).await {
+        Ok(i) => report(true, &format!("search over all of INBOX works ({} emails)", i.entries.len())),
+        Err(e) => report(false, &format!("search over all of INBOX: {e}")),
+    }
+
+    let attachments = store.search_index("INBOX", &SearchQuery { has_attachment: Some(true), ..Default::default() }).await;
+    match &attachments {
+        Ok(_) => report(true, "Bridge supports the has_attachment search filter"),
+        Err(e) => report(false, &format!("has_attachment search filter: {e}")),
+    }
+
+    // How often the has_attachment filter agrees with a full parse. Counts only.
+    if let Ok(l) = store.list_messages("INBOX", 100, 0, false).await {
+        let with = store
+            .search_index("INBOX", &SearchQuery { has_attachment: Some(true), ..Default::default() })
+            .await
+            .map(|i| i.entries.into_iter().map(|e| e.uid).collect::<std::collections::HashSet<_>>())
+            .unwrap_or_default();
+        let (mut agree, mut missed, mut extra) = (0, 0, 0);
+        for s in &l.items {
+            let Ok(raw) = store.fetch_raw("INBOX", l.uid_validity, s.uid).await else { continue };
+            let real = message::has_marked_attachment(&raw);
+            match (real, with.contains(&s.uid)) {
+                (a, b) if a == b => agree += 1,
+                (true, false) => missed += 1,
+                _ => extra += 1,
+            }
+        }
+        println!("info has_attachment matches the attachments marked in {agree} of {} recent emails ({missed} missed, {extra} wrongly included)", l.items.len());
+    }
+
+    // Count only: which recent senders Proton verified. Prints no content.
+    if let Ok(l) = store.list_messages("INBOX", 10, 0, false).await {
+        let mut verified = 0;
+        let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+        for s in &l.items {
+            if let Ok(raw) = store.fetch_raw("INBOX", l.uid_validity, s.uid).await {
+                if message::parse(&raw).is_ok_and(|e| e.verified_sender.is_some()) {
+                    verified += 1;
+                }
+                *kinds.entry(message::auth_summary(&raw)).or_default() += 1;
+            }
+        }
+        for (kind, n) in &kinds {
+            println!("     {n} x {kind}");
+        }
+        println!(
+            "info {verified} of the last {} INBOX emails have a Proton-verified sender (these can offer \"Save All from Sender\")",
+            l.items.len()
+        );
     }
 
     match store.list_messages("INBOX", 1, 0, true).await {

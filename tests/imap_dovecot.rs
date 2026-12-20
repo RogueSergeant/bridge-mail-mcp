@@ -11,7 +11,7 @@ use serde_json::json;
 use bridge_mail_mcp::imap::{self, ImapSettings, ImapStore, Security};
 use bridge_mail_mcp::message;
 use bridge_mail_mcp::safety::{Decision, ScanVerdict};
-use bridge_mail_mcp::store::{MailStore, SearchQuery};
+use bridge_mail_mcp::store::{MailStore, SearchQuery, Summary};
 
 const PASSWORD: &str = "testpass";
 
@@ -50,6 +50,8 @@ async fn seeded(user: &str) -> ImapStore {
         ("Labels/Promo", spam),
         ("Labels/Promo", common::plain("promo-ok@shop.example", "Shop <deals@shop.example>", "Sale", "Fri, 18 Dec 2026 09:00:00 +0000", "50% off")),
         ("Folders/Work", common::plain("work@example.com", "Boss <boss@example.com>", "Work report", "Thu, 17 Dec 2026 09:00:00 +0000", "Report due")),
+        ("Sent", common::reply("r1@proton.me", "me@proton.me", "Re: Lunch", "Mon, 14 Dec 2026 11:00:00 +0000", "<lunch@example.com>", "<lunch@example.com>", "carol@example.com", "Friday is good.")),
+        ("Archive", common::reply("r2@example.com", "Ada <ada@example.com>", "Re: Lunch", "Mon, 14 Dec 2026 12:00:00 +0000", "<r1@proton.me>", "<lunch@example.com> <r1@proton.me>", "", "Great, see you then.")),
     ];
     for (mailbox, raw) in mail {
         // Date searches use arrival time, so set it to match the Date header.
@@ -124,29 +126,64 @@ async fn listing_is_newest_first_pages_and_never_sets_seen() {
 #[ignore = "needs Docker: scripts/test-imap.sh"]
 async fn search_criteria_work_against_a_real_server() {
     let store = seeded("search").await;
-    let q = |f: fn(&mut SearchQuery)| {
+    async fn find(store: &ImapStore, mailbox: &str, f: fn(&mut SearchQuery)) -> Vec<Summary> {
         let mut q = SearchQuery::default();
         f(&mut q);
-        q
-    };
-    let by_from = store.search("INBOX", &q(|q| q.from = Some("ada@example.com".into())), 10).await.unwrap();
-    assert_eq!(by_from.items.len(), 1);
-    assert_eq!(by_from.items[0].subject, "Lunch");
+        let index = store.search_index(mailbox, &q).await.unwrap();
+        let uids: Vec<u32> = index.entries.iter().map(|e| e.uid).collect();
+        store.summaries(mailbox, index.uid_validity, &uids).await.unwrap()
+    }
+    let by_from = find(&store, "INBOX", |q| q.from = Some("ada@example.com".into())).await;
+    assert_eq!(by_from.len(), 1);
+    assert_eq!(by_from[0].subject, "Lunch");
 
-    let by_subject = store.search("INBOX", &q(|q| q.subject = Some("invoice".into())), 10).await.unwrap();
-    assert_eq!(by_subject.items[0].subject, "Invoice 42");
+    assert_eq!(find(&store, "INBOX", |q| q.subject = Some("invoice".into())).await[0].subject, "Invoice 42");
+    assert_eq!(find(&store, "INBOX", |q| q.subject = Some("Café".into())).await.len(), 1, "UTF-8 search terms");
+    assert_eq!(find(&store, "INBOX", |q| q.since = chrono::NaiveDate::from_ymd_opt(2026, 12, 15)).await.len(), 2);
+    assert!(find(&store, "INBOX", |q| q.text = Some("a \"quoted\" \\ term".into())).await.is_empty(), "escaped, not a syntax error");
+    assert_eq!(find(&store, "Sent", |q| q.cc = Some("carol@".into())).await.len(), 1);
+}
 
-    let utf8 = store.search("INBOX", &q(|q| q.subject = Some("Café".into())), 10).await.unwrap();
-    assert_eq!(utf8.items.len(), 1, "UTF-8 search terms");
+#[tokio::test]
+#[ignore = "needs Docker: scripts/test-imap.sh"]
+async fn index_has_arrival_dates_ids_and_attachment_filtering() {
+    let store = seeded("index").await;
+    let all = store.search_index("INBOX", &SearchQuery::default()).await.unwrap();
+    assert_eq!(all.entries.len(), 3);
+    let lunch = all.entries.iter().find(|e| e.message_id.as_deref() == Some("lunch@example.com")).expect("Message-ID without brackets");
+    assert_eq!(lunch.arrived, chrono::DateTime::parse_from_rfc2822("Mon, 14 Dec 2026 10:00:00 +0000").unwrap().timestamp());
 
-    let dated = store
-        .search("INBOX", &q(|q| q.since = chrono::NaiveDate::from_ymd_opt(2026, 12, 15)), 10)
-        .await
-        .unwrap();
-    assert_eq!(dated.items.len(), 2);
+    let with = store.search_index("INBOX", &SearchQuery { has_attachment: Some(true), ..Default::default() }).await.unwrap();
+    let ids: Vec<_> = with.entries.iter().filter_map(|e| e.message_id.clone()).collect();
+    assert_eq!(ids, ["inv42@vendor.example"]);
+    let without = store.search_index("INBOX", &SearchQuery { has_attachment: Some(false), ..Default::default() }).await.unwrap();
+    assert_eq!(without.entries.len(), 2);
 
-    let quoted = store.search("INBOX", &q(|q| q.text = Some("a \"quoted\" \\ term".into())), 10).await.unwrap();
-    assert_eq!(quoted.items.len(), 0, "quotes and backslashes are escaped, not a syntax error");
+    let err = store.summaries("INBOX", all.uid_validity + 1, &[1]).await.unwrap_err();
+    assert!(err.to_string().contains("renumbered"));
+}
+
+#[tokio::test]
+#[ignore = "needs Docker: scripts/test-imap.sh"]
+async fn thread_links_are_found_through_references_and_in_reply_to() {
+    let store = seeded("thread").await;
+    let q = SearchQuery { thread_ids: vec!["lunch@example.com".into()], ..Default::default() };
+    for (mailbox, expected) in [("INBOX", "lunch@example.com"), ("Sent", "r1@proton.me"), ("Archive", "r2@example.com")] {
+        let found = store.search_index(mailbox, &q).await.unwrap();
+        let ids: Vec<_> = found.entries.iter().filter_map(|e| e.message_id.clone()).collect();
+        assert_eq!(ids, [expected], "{mailbox}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker: scripts/test-imap.sh"]
+async fn message_id_checks_are_exact_and_batched() {
+    let store = seeded("present").await;
+    let mut ids: Vec<String> = (0..45).map(|i| format!("nothing-{i}@x")).collect();
+    ids.push("spam1@evil.test".into());
+    ids.push("spam1@evil".into());
+    let present = store.present_message_ids("Spam", &ids).await.unwrap();
+    assert_eq!(present.into_iter().collect::<Vec<_>>(), ["spam1@evil.test"], "a substring of an id is not a match");
 }
 
 #[tokio::test]
@@ -221,9 +258,21 @@ async fn full_pipeline_over_real_imap() {
     let raw = store.fetch_raw("Drafts", drafts.uid_validity, drafts.items[0].uid).await.unwrap();
     assert!(message::parse(&raw).unwrap().body.contains("> Lunch on Friday?"));
 
-    let invoice = store.search("INBOX", &SearchQuery { subject: Some("Invoice".into()), ..Default::default() }, 1).await.unwrap();
-    let inv_id = format!("{}.{}@INBOX", invoice.uid_validity, invoice.items[0].uid);
+    let invoice = store.search_index("INBOX", &SearchQuery { subject: Some("Invoice".into()), ..Default::default() }).await.unwrap();
+    let inv_id = format!("{}.{}@INBOX", invoice.uid_validity, invoice.entries[0].uid);
     let saved = h.call("save_attachment", json!({ "id": inv_id, "index": 0 })).await;
     assert!(!saved.is_error, "{}", saved.text);
     assert_eq!(std::fs::read(h.downloads.path().join("invoice-42.pdf")).unwrap(), b"%PDF-1.4\n");
+
+    let found = h.call("search_messages", json!({ "has_attachment": true })).await;
+    assert!(found.text.contains("1 match(es)") && found.text.contains("Invoice 42"), "{}", found.text);
+
+    let thread = h.call("get_thread", json!({ "id": id })).await;
+    assert!(!thread.is_error, "{}", thread.text);
+    assert!(thread.text.contains("Conversation: 4 message(s)"), "the reply draft made above is part of it too:\n{}", thread.text);
+    let order: Vec<usize> = ["Lunch on Friday?", "Friday is good.", "Great, see you then.", "Friday works."]
+        .iter()
+        .map(|t| thread.text.find(t).unwrap_or_else(|| panic!("{t} missing: {}", thread.text)))
+        .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "oldest first");
 }

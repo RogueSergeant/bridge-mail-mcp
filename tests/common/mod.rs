@@ -13,13 +13,25 @@ use rmcp::{ClientHandler, RoleClient, ServiceExt};
 use bridge_mail_mcp::message;
 use bridge_mail_mcp::safety::{ApprovalRequest, Approver, Decision, ScanVerdict, Scanner};
 use bridge_mail_mcp::server::{ProtonServer, Settings};
-use bridge_mail_mcp::store::{Listing, MailStore, MailboxInfo, SearchQuery, summary_from_headers, window};
+use bridge_mail_mcp::store::{
+    IndexEntry, Listing, MailStore, MailboxInfo, SearchIndex, SearchQuery, Summary, summary_from_headers, window,
+};
 
 pub const ME: &str = "me@proton.me";
 
 
 pub fn plain(id: &str, from: &str, subject: &str, date: &str, body: &str) -> Vec<u8> {
     format!("From: {from}\r\nTo: {ME}\r\nSubject: {subject}\r\nMessage-ID: <{id}>\r\nDate: {date}\r\n\r\n{body}\r\n").into_bytes()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn reply(id: &str, from: &str, subject: &str, date: &str, in_reply_to: &str, references: &str, cc: &str, body: &str) -> Vec<u8> {
+    let cc = if cc.is_empty() { String::new() } else { format!("Cc: {cc}\r\n") };
+    format!(
+        "From: {from}\r\nTo: {ME}\r\n{cc}Subject: {subject}\r\nMessage-ID: <{id}>\r\nIn-Reply-To: {in_reply_to}\r\n\
+References: {references}\r\nDate: {date}\r\n\r\n{body}\r\n"
+    )
+    .into_bytes()
 }
 
 pub fn with_pdf(id: &str) -> Vec<u8> {
@@ -30,6 +42,13 @@ Date: Tue, 15 Dec 2026 09:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: mult
 Content-Disposition: attachment; filename=\"invoice-42.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--M--\r\n"
     )
     .into_bytes()
+}
+
+/// An email Proton's DMARC check passed, with a PDF attached.
+pub fn verified_with_pdf(id: &str, from_addr: &str, auth_results: &str) -> Vec<u8> {
+    let raw = String::from_utf8(with_pdf(id)).unwrap();
+    let raw = raw.replace("From: Billing <billing@vendor.example>", &format!("From: Repairs <{from_addr}>"));
+    format!("Authentication-Results: {auth_results}\r\n{raw}").into_bytes()
 }
 
 /// A malicious email: hidden instructions, plus a fake end marker.
@@ -57,11 +76,11 @@ pub struct FakeMailbox {
     pub messages: Vec<FakeMessage>,
 }
 
-fn mb(name: &str, attrs: &[&str], messages: Vec<FakeMessage>) -> FakeMailbox {
+pub fn mb(name: &str, attrs: &[&str], messages: Vec<FakeMessage>) -> FakeMailbox {
     FakeMailbox { name: name.into(), attributes: attrs.iter().map(|s| s.to_string()).collect(), uid_validity: 100, messages }
 }
 
-fn m(uid: u32, raw: Vec<u8>) -> FakeMessage {
+pub fn m(uid: u32, raw: Vec<u8>) -> FakeMessage {
     FakeMessage { uid, raw, seen: false }
 }
 
@@ -99,6 +118,8 @@ pub struct FakeStore {
     pub drafts: Mutex<Vec<Vec<u8>>>,
     /// Mailboxes the server opened.
     pub opened: Mutex<Vec<String>>,
+    /// Mailboxes the server searched (not counting Spam/Trash checks).
+    pub searched: Mutex<Vec<String>>,
 }
 
 impl FakeStore {
@@ -149,21 +170,52 @@ impl MailStore for FakeStore {
         })
     }
 
-    async fn search(&self, mailbox: &str, q: &SearchQuery, limit: u32) -> Result<Listing> {
+    async fn search_index(&self, mailbox: &str, q: &SearchQuery) -> Result<SearchIndex> {
+        self.searched.lock().unwrap().push(mailbox.to_string());
         self.with_box(mailbox, |b| {
-            let uids: Vec<u32> = b
+            let entries = b
                 .messages
                 .iter()
-                .filter(|m| {
-                    let Ok(e) = message::parse(&m.raw) else { return false };
-                    contains(&message::join_people(&e.from), &q.from)
+                .filter_map(|m| {
+                    let e = message::parse(&m.raw).ok()?;
+                    let parsed = mail_parser::MessageParser::default().parse(&m.raw)?;
+                    let header = |name: &str| {
+                        parsed.headers().all(name).map(|h| String::from_utf8_lossy(h.raw_value()).into_owned()).collect::<Vec<_>>().join(" ")
+                    };
+                    let day = parsed.date().and_then(|d| chrono::NaiveDate::from_ymd_opt(d.year as i32, d.month as u32, d.day as u32));
+                    let linked = q.thread_ids.is_empty()
+                        || q.thread_ids.iter().any(|id| {
+                            let id = id.trim_matches(['<', '>']);
+                            ["Message-ID", "References", "In-Reply-To"].iter().any(|h| header(h).contains(id))
+                        });
+                    let matches = contains(&message::join_people(&e.from), &q.from)
+                        && contains(&message::join_people(&e.to), &q.to)
+                        && contains(&header("Cc"), &q.cc)
+                        && contains(&header("Bcc"), &q.bcc)
                         && contains(&e.subject, &q.subject)
                         && contains(&format!("{} {}", e.subject, e.body), &q.text)
+                        && (!q.unread_only || !m.seen)
+                        && q.since.is_none_or(|s| day.is_some_and(|d| d >= s))
+                        && q.before.is_none_or(|s| day.is_some_and(|d| d < s))
+                        && q.has_attachment.is_none_or(|want| want == !e.attachments.is_empty())
+                        && linked;
+                    matches.then(|| IndexEntry {
+                        uid: m.uid,
+                        arrived: parsed.date().map(|d| d.to_timestamp()).unwrap_or(0),
+                        message_id: e.message_id.clone(),
+                    })
                 })
-                .map(|m| m.uid)
                 .collect();
-            let total = uids.len() as u32;
-            Ok(Self::listing(b, window(uids, 0, limit), total))
+            Ok(SearchIndex { uid_validity: b.uid_validity, entries })
+        })
+    }
+
+    async fn summaries(&self, mailbox: &str, uid_validity: u32, uids: &[u32]) -> Result<Vec<Summary>> {
+        self.with_box(mailbox, |b| {
+            if b.uid_validity != uid_validity {
+                bail!("renumbered");
+            }
+            Ok(Self::listing(b, uids.to_vec(), 0).items)
         })
     }
 

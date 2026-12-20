@@ -7,7 +7,11 @@ Proton Mail Bridge. macOS only.
 
 ## What Claude can do
 
-- List, search and read your mail
+- Search all your folders and labels at once, by sender, recipients (To, Cc, Bcc), subject,
+  text, date and whether there's an attachment, newest first, in pages
+- Pull up a whole conversation from any one email, across folders, oldest first
+- Read emails, including very long ones in parts, optionally without quoted replies and
+  signatures
 - Write drafts: new emails, replies and forwards
 - Save attachments, but only after a virus scan and your approval
 
@@ -27,6 +31,10 @@ Proton Mail Bridge. macOS only.
 - **Attachments are checked twice.** Each one is scanned with ClamAV. If it's clean, a macOS
   dialog shows you the sender and file and asks you to approve. Claude can't see or click this
   dialog. Approved files go to `~/Downloads/Bridge Mail MCP` and can't run.
+- **Save All from Sender, only for verified senders.** If Proton confirmed an email really came
+  from the sender's domain (a DMARC pass), the dialog offers "Save All from Sender". Their later
+  attachments then save without asking until Claude restarts. Each one is still scanned. Faked
+  senders never get this option.
 - **Drafts can only come from your addresses.**
 - **Your password stays in the macOS Keychain**, and the server only talks to Bridge on your Mac.
 

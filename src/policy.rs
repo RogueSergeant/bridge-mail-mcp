@@ -16,8 +16,8 @@ const ALLOWED_SYSTEM: &[&str] = &["INBOX", "Sent", "Drafts", "Archive", "Starred
 const ALLOWED_PREFIXES: &[&str] = &["Folders/", "Labels/"];
 const BLOCKED_ATTRIBUTES: &[&str] = &["\\junk", "\\trash", "\\all"];
 
-/// Mailboxes searched when none is given.
-const SEARCHABLE_SYSTEM: &[&str] = &["INBOX", "Archive", "Sent", "Drafts"];
+/// Mailboxes searched when none is given, as well as Folders/* and Labels/*.
+const SEARCHABLE_SYSTEM: &[&str] = &["INBOX", "Archive", "Sent", "Drafts", "Starred"];
 
 /// Names that mean junk or deleted mail, e.g. imported `Folders/[INBOX]Junk`.
 const BLOCKED_LEAF_NAMES: &[&str] = &[
@@ -61,7 +61,7 @@ pub fn needs_location_check(name: &str) -> bool {
 
 /// Whether a mailbox is searched when none is given.
 pub fn is_default_search_target(name: &str) -> bool {
-    SEARCHABLE_SYSTEM.contains(&canonical(name)) || name.starts_with("Folders/")
+    SEARCHABLE_SYSTEM.contains(&canonical(name)) || name.starts_with("Folders/") || name.starts_with("Labels/")
 }
 
 pub fn refusal(name: &str) -> String {
@@ -169,11 +169,11 @@ mod tests {
     }
 
     #[test]
-    fn default_search_covers_exclusive_locations_only() {
-        for name in ["INBOX", "Archive", "Sent", "Drafts", "Folders/Work"] {
+    fn default_search_covers_folders_and_labels() {
+        for name in ["INBOX", "Archive", "Sent", "Drafts", "Starred", "Folders/Work", "Labels/Tax"] {
             assert!(is_default_search_target(name));
         }
-        for name in ["Starred", "Labels/Tax", "Spam", "Trash", "All Mail"] {
+        for name in ["Spam", "Trash", "All Mail", "Scheduled"] {
             assert!(!is_default_search_target(name));
         }
     }

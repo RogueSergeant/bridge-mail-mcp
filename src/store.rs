@@ -43,19 +43,42 @@ pub struct Listing {
 pub struct SearchQuery {
     pub from: Option<String>,
     pub to: Option<String>,
+    pub cc: Option<String>,
+    pub bcc: Option<String>,
     pub subject: Option<String>,
     pub text: Option<String>,
     pub since: Option<NaiveDate>,
     pub before: Option<NaiveDate>,
     pub unread_only: bool,
+    /// Only messages with (true) or without (false) attachments.
+    pub has_attachment: Option<bool>,
+    /// Messages whose Message-ID, References or In-Reply-To mention any of these ids.
+    pub thread_ids: Vec<String>,
+}
+
+/// One search match: enough to sort, dedupe and page before fetching details.
+#[derive(Debug, Clone)]
+pub struct IndexEntry {
+    pub uid: u32,
+    /// Arrival time, seconds since 1970.
+    pub arrived: i64,
+    pub message_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchIndex {
+    pub uid_validity: u32,
+    pub entries: Vec<IndexEntry>,
 }
 
 pub trait MailStore: Send + Sync + 'static {
     fn list_mailboxes(&self, with_counts: bool) -> impl Future<Output = Result<Vec<MailboxInfo>>> + Send;
     /// Newest first. Doesn't mark anything read.
     fn list_messages(&self, mailbox: &str, limit: u32, offset: u32, unread_only: bool) -> impl Future<Output = Result<Listing>> + Send;
-    /// Newest first. Doesn't mark anything read.
-    fn search(&self, mailbox: &str, query: &SearchQuery, limit: u32) -> impl Future<Output = Result<Listing>> + Send;
+    /// Every match in a mailbox, in no particular order. Doesn't mark anything read.
+    fn search_index(&self, mailbox: &str, query: &SearchQuery) -> impl Future<Output = Result<SearchIndex>> + Send;
+    /// Summaries of these messages. Fails if the ids are stale.
+    fn summaries(&self, mailbox: &str, uid_validity: u32, uids: &[u32]) -> impl Future<Output = Result<Vec<Summary>>> + Send;
     /// The full message. Fails if the id is stale.
     fn fetch_raw(&self, mailbox: &str, uid_validity: u32, uid: u32) -> impl Future<Output = Result<Vec<u8>>> + Send;
     /// Which of these Message-IDs are in `mailbox`. Used to spot Spam/Trash mail in labels.
@@ -91,6 +114,21 @@ pub fn summary_from_headers(uid: u32, header: &[u8], seen: bool, flagged: bool, 
     }
 }
 
+/// Whether a message has attachments, from its top-level Content-Type. Bridge builds every
+/// message's MIME itself and puts real attachments in multipart/mixed; `check` compares this
+/// with a full parse of recent mail.
+pub fn header_has_attachment(header: &[u8]) -> bool {
+    let Some(h) = MessageParser::default().parse_headers(header) else { return false };
+    match h.content_type() {
+        Some(ct) => {
+            let ty = ct.ctype().to_ascii_lowercase();
+            let sub = ct.subtype().unwrap_or("").to_ascii_lowercase();
+            (ty == "multipart" && sub == "mixed") || !(ty == "multipart" || ty == "text")
+        }
+        None => false,
+    }
+}
+
 /// Quote a search term. Line breaks are refused, since they could inject IMAP commands.
 pub fn imap_quote(value: &str) -> Result<String> {
     if value.contains(['\r', '\n', '\0']) {
@@ -106,7 +144,9 @@ pub fn imap_date(date: NaiveDate) -> String {
 /// Turn a search into an IMAP SEARCH command.
 pub fn search_criteria(q: &SearchQuery) -> Result<String> {
     let mut parts: Vec<String> = Vec::new();
-    for (key, value) in [("FROM", &q.from), ("TO", &q.to), ("SUBJECT", &q.subject), ("TEXT", &q.text)] {
+    for (key, value) in
+        [("FROM", &q.from), ("TO", &q.to), ("CC", &q.cc), ("BCC", &q.bcc), ("SUBJECT", &q.subject), ("TEXT", &q.text)]
+    {
         if let Some(v) = value.as_deref().filter(|v| !v.trim().is_empty()) {
             parts.push(format!("{key} {}", imap_quote(v)?));
         }
@@ -120,9 +160,28 @@ pub fn search_criteria(q: &SearchQuery) -> Result<String> {
     if q.unread_only {
         parts.push("UNSEEN".into());
     }
+    if !q.thread_ids.is_empty() {
+        let mut terms = Vec::new();
+        for id in &q.thread_ids {
+            let id = imap_quote(id.trim_matches(['<', '>']))?;
+            for header in ["Message-ID", "References", "In-Reply-To"] {
+                terms.push(format!("HEADER {header} {id}"));
+            }
+        }
+        parts.push(format!("({})", any_of(&terms)));
+    }
     let criteria = if parts.is_empty() { "ALL".to_string() } else { parts.join(" ") };
     let non_ascii = !criteria.is_ascii();
     Ok(if non_ascii { format!("CHARSET UTF-8 {criteria}") } else { criteria })
+}
+
+/// IMAP's OR takes two terms, so nest it: `OR a OR b c`.
+pub fn any_of(terms: &[String]) -> String {
+    match terms {
+        [] => "ALL".into(),
+        [one] => one.clone(),
+        [first, rest @ ..] => format!("OR {first} {}", any_of(rest)),
+    }
 }
 
 /// Sort newest first, then take one page.
@@ -175,6 +234,43 @@ mod tests {
     fn injection_through_a_search_field_is_refused() {
         let q = SearchQuery { text: Some("a\"\r\nA2 APPEND Drafts".into()), ..Default::default() };
         assert!(search_criteria(&q).is_err());
+    }
+
+    #[test]
+    fn cc_and_bcc_are_searchable() {
+        let q = SearchQuery { cc: Some("a@x.com".into()), bcc: Some("b@x.com".into()), ..Default::default() };
+        assert_eq!(search_criteria(&q).unwrap(), r#"CC "a@x.com" BCC "b@x.com""#);
+    }
+
+    #[test]
+    fn thread_ids_match_any_linking_header() {
+        let q = SearchQuery { thread_ids: vec!["<a@x>".into(), "b@x".into()], ..Default::default() };
+        assert_eq!(
+            search_criteria(&q).unwrap(),
+            r#"(OR HEADER Message-ID "a@x" OR HEADER References "a@x" OR HEADER In-Reply-To "a@x" OR HEADER Message-ID "b@x" OR HEADER References "b@x" HEADER In-Reply-To "b@x")"#
+        );
+        let bad = SearchQuery { thread_ids: vec!["a\r\nA1 LOGOUT".into()], ..Default::default() };
+        assert!(search_criteria(&bad).is_err());
+    }
+
+    #[test]
+    fn any_of_nests_or() {
+        assert_eq!(any_of(&["a".into()]), "a");
+        assert_eq!(any_of(&["a".into(), "b".into(), "c".into()]), "OR a OR b c");
+    }
+
+    #[test]
+    fn attachments_are_judged_by_the_top_level_type() {
+        for (ct, want) in [
+            ("multipart/mixed; boundary=x", true),
+            ("application/pdf", true),
+            ("multipart/alternative; boundary=x", false),
+            ("multipart/related; boundary=x", false),
+            ("text/html", false),
+        ] {
+            assert_eq!(header_has_attachment(format!("Content-Type: {ct}\r\n\r\n").as_bytes()), want, "{ct}");
+        }
+        assert!(!header_has_attachment(b"Subject: x\r\n\r\n"));
     }
 
     #[test]

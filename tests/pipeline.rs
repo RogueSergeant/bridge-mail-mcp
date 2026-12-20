@@ -27,14 +27,14 @@ async fn exposes_exactly_the_intended_tools_and_nothing_that_sends_or_deletes() 
     assert_eq!(
         names,
         [
-            "create_draft", "create_forward_draft", "create_reply_draft", "list_mailboxes",
+            "create_draft", "create_forward_draft", "create_reply_draft", "get_thread", "list_mailboxes",
             "list_messages", "read_message", "save_attachment", "search_messages"
         ]
     );
     for t in &tools {
         let ann = t.annotations.as_ref().expect("every tool is annotated");
         assert_eq!(ann.destructive_hint, Some(false), "{} must not be destructive", t.name);
-        let reads = ["list_mailboxes", "list_messages", "search_messages", "read_message"];
+        let reads = ["list_mailboxes", "list_messages", "search_messages", "read_message", "get_thread"];
         assert_eq!(ann.read_only_hint, Some(reads.contains(&t.name.as_ref())), "{}", t.name);
     }
 }
@@ -169,18 +169,18 @@ async fn ids_from_a_listing_round_trip_into_read_message() {
 
 
 #[tokio::test]
-async fn search_without_mailbox_covers_own_mail_but_never_spam_trash_or_labels() {
+async fn search_without_mailbox_covers_folders_and_labels_but_never_spam_or_trash() {
     let h = fake().await;
     let r = h.call("search_messages", json!({ "text": "report" })).await;
     assert!(!r.is_error, "{}", r.text);
     assert_fenced(&r.text);
     assert!(r.text.contains("Work report"));
-    let opened = h.store.opened.lock().unwrap().clone();
+    let searched = h.store.searched.lock().unwrap().clone();
     for forbidden in ["Spam", "Trash", "All Mail", "Folders/Quarantine"] {
-        assert!(!opened.iter().any(|o| o == forbidden), "{forbidden} was searched: {opened:?}");
+        assert!(!searched.iter().any(|o| o == forbidden), "{forbidden} was searched: {searched:?}");
     }
-    for expected in ["INBOX", "Archive", "Sent", "Drafts", "Folders/Work"] {
-        assert!(opened.iter().any(|o| o == expected), "{expected} not searched");
+    for expected in ["INBOX", "Archive", "Sent", "Drafts", "Starred", "Folders/Work", "Labels/Promo"] {
+        assert!(searched.iter().any(|o| o == expected), "{expected} not searched");
     }
 }
 
@@ -326,4 +326,221 @@ async fn attachments_from_forbidden_mail_or_bad_indexes_are_refused() {
     let r = h.call("save_attachment", json!({ "id": "100.2@INBOX", "index": 5 })).await;
     assert!(r.is_error && r.text.contains("no attachment at index 5"));
     assert!(h.approver.asked.lock().unwrap().is_empty());
+}
+
+async fn with_boxes(boxes: Vec<FakeMailbox>, decision: Decision) -> Harness<FakeStore> {
+    start(std::sync::Arc::new(FakeStore::new(boxes)), Some(ScanVerdict::Clean), decision).await
+}
+
+fn ids_in(text: &str) -> Vec<String> {
+    text.lines().filter_map(|l| l.trim().strip_prefix("- id: ").map(str::to_string)).collect()
+}
+
+#[tokio::test]
+async fn search_sorts_by_real_time_across_timezones_and_mailboxes() {
+    // 23:30 at -08:00 is 07:30 UTC on the 15th: newer than 06:00 UTC, though it sorts lower as text.
+    let h = with_boxes(
+        vec![
+            mb("INBOX", &[], vec![m(1, plain("utc@x", "a@x.com", "UTC morning", "Tue, 15 Dec 2026 06:00:00 +0000", "x"))]),
+            mb("Folders/US", &[], vec![m(1, plain("pst@x", "b@x.com", "Pacific night", "Mon, 14 Dec 2026 23:30:00 -0800", "x"))]),
+            mb("Archive", &["\\Archive"], vec![m(1, plain("old@x", "c@x.com", "Older", "Sun, 13 Dec 2026 06:00:00 +0000", "x"))]),
+        ],
+        Decision::Denied,
+    )
+    .await;
+    let r = h.call("search_messages", json!({})).await;
+    let order: Vec<usize> = ["Pacific night", "UTC morning", "Older"].iter().map(|s| r.text.find(s).unwrap()).collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{}", r.text);
+}
+
+#[tokio::test]
+async fn search_pages_with_offset_and_says_how_to_continue() {
+    let h = fake().await;
+    let first = h.call("search_messages", json!({ "limit": 2 })).await;
+    assert!(first.text.contains("showing 1-2"), "{}", first.text);
+    assert!(first.text.contains("call search_messages again with offset=2"), "{}", first.text);
+    let second = h.call("search_messages", json!({ "limit": 2, "offset": 2 })).await;
+    assert!(second.text.contains("showing 3-4"), "{}", second.text);
+    let a = ids_in(&first.text);
+    assert!(ids_in(&second.text).iter().all(|id| !a.contains(id)), "pages don't overlap");
+
+    let all = h.call("search_messages", json!({ "limit": 100 })).await;
+    assert!(!all.text.contains("More results"));
+    let past = h.call("search_messages", json!({ "offset": 500 })).await;
+    assert!(past.text.contains("none from offset 500"), "{}", past.text);
+}
+
+#[tokio::test]
+async fn labelled_copies_appear_once_and_spam_copies_never() {
+    let lunch = plain("lunch@x", "Ada <ada@x.com>", "Lunch", "Mon, 14 Dec 2026 10:00:00 +0000", "Friday?");
+    let spam = plain("spam@x", "win@evil.test", "You won", "Mon, 14 Dec 2026 11:00:00 +0000", "Claim");
+    let h = with_boxes(
+        vec![
+            mb("INBOX", &[], vec![m(7, lunch.clone())]),
+            mb("Labels/Housing", &[], vec![m(1, lunch.clone()), m(2, spam.clone())]),
+            mb("Starred", &["\\Flagged"], vec![m(1, lunch)]),
+            mb("Spam", &["\\Junk"], vec![m(1, spam)]),
+        ],
+        Decision::Denied,
+    )
+    .await;
+    let r = h.call("search_messages", json!({})).await;
+    assert_eq!(ids_in(&r.text), ["100.7@INBOX"], "{}", r.text);
+    assert!(r.text.contains("1 match(es)") && !r.text.contains("You won"), "{}", r.text);
+    assert!(r.text.contains("1 message(s) withheld"), "{}", r.text);
+}
+
+#[tokio::test]
+async fn search_filters_by_cc_bcc_and_attachments() {
+    let cc = reply("cc@x", "Ada <ada@x.com>", "Repairs", "Mon, 14 Dec 2026 10:00:00 +0000", "<a@x>", "<a@x>", "councillor@town.gov", "cc'd");
+    let bcc = format!("Bcc: ombudsman@x.org\r\n{}", String::from_utf8(plain("bcc@x", ME, "Complaint", "Mon, 14 Dec 2026 11:00:00 +0000", "sent")).unwrap());
+    let h = with_boxes(
+        vec![
+            mb("INBOX", &[], vec![m(1, cc), m(2, with_pdf("pdf@x"))]),
+            mb("Sent", &["\\Sent"], vec![m(1, bcc.into_bytes())]),
+        ],
+        Decision::Denied,
+    )
+    .await;
+    let r = h.call("search_messages", json!({ "cc": "councillor" })).await;
+    assert_eq!(ids_in(&r.text), ["100.1@INBOX"], "{}", r.text);
+    let r = h.call("search_messages", json!({ "bcc": "ombudsman" })).await;
+    assert_eq!(ids_in(&r.text), ["100.1@Sent"], "{}", r.text);
+    let r = h.call("search_messages", json!({ "has_attachment": true })).await;
+    assert_eq!(ids_in(&r.text), ["100.2@INBOX"], "{}", r.text);
+    let r = h.call("search_messages", json!({ "has_attachment": false })).await;
+    assert_eq!(ids_in(&r.text).len(), 2, "{}", r.text);
+}
+
+fn housing_thread() -> Vec<FakeMailbox> {
+    let start = plain("leak@me", "Me <me@proton.me>", "Damp in bedroom", "Mon, 2 Mar 2026 09:00:00 +0000", "There is damp in the bedroom.");
+    let reply1 = reply(
+        "r1@housing.org", "Housing <repairs@housing.org>", "RE: Damp in bedroom", "Tue, 3 Mar 2026 09:00:00 +0000",
+        "<leak@me>", "<leak@me>", "",
+        "We will send an inspector.\n\nOn Mon, 2 Mar 2026, Me wrote:\n> There is damp in the bedroom.",
+    );
+    let reply2 = reply(
+        "r2@me", "Me <me@proton.me>", "RE: Damp in bedroom", "Wed, 4 Mar 2026 09:00:00 +0000",
+        "<r1@housing.org>", "<leak@me> <r1@housing.org>", "", "Nobody came. Please chase.",
+    );
+    // A reply that only mentions the first reply, found on the second round.
+    let reply3 = reply(
+        "r3@housing.org", "Housing <repairs@housing.org>", "RE: Damp in bedroom", "Thu, 5 Mar 2026 09:00:00 +0000",
+        "<r2@me>", "<r2@me>", "", "Inspector booked for Friday.",
+    );
+    let phish = reply("p@evil", "evil@evil.test", "RE: Damp", "Fri, 6 Mar 2026 09:00:00 +0000", "<leak@me>", "<leak@me>", "", "PHISH TEXT");
+    let unrelated = plain("other@x", "a@x.com", "Damp in bedroom", "Sat, 7 Mar 2026 09:00:00 +0000", "Same subject, different thread");
+    vec![
+        mb("Sent", &["\\Sent"], vec![m(1, start), m(2, reply2)]),
+        mb("INBOX", &[], vec![m(1, reply1.clone()), m(2, unrelated)]),
+        mb("Folders/Housing", &[], vec![m(1, reply3)]),
+        mb("Labels/Complaint", &[], vec![m(1, reply1), m(2, phish.clone())]),
+        mb("Spam", &["\\Junk"], vec![m(1, phish)]),
+    ]
+}
+
+#[tokio::test]
+async fn get_thread_follows_the_whole_conversation_oldest_first() {
+    let h = with_boxes(housing_thread(), Decision::Denied).await;
+    let r = h.call("get_thread", json!({ "id": "100.1@INBOX" })).await;
+    assert!(!r.is_error, "{}", r.text);
+    assert_fenced(&r.text);
+    assert!(r.text.contains("Conversation: 4 message(s)"), "{}", r.text);
+    let order: Vec<usize> = ["There is damp", "We will send an inspector", "Nobody came", "Inspector booked"]
+        .iter()
+        .map(|t| r.text.find(t).unwrap_or_else(|| panic!("{t} missing:\n{}", r.text)))
+        .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "oldest first:\n{}", r.text);
+    assert!(!r.text.contains("PHISH TEXT"), "Spam copies stay hidden");
+    assert!(!r.text.contains("different thread"), "same subject is not the same thread");
+    assert!(!r.text.contains("> There is damp"), "quoted history is stripped by default");
+    assert_eq!(r.text.matches("We will send an inspector").count(), 1, "labelled copy appears once");
+}
+
+#[tokio::test]
+async fn get_thread_can_list_without_bodies_and_respects_the_budget() {
+    let h = with_boxes(housing_thread(), Decision::Denied).await;
+    let r = h.call("get_thread", json!({ "id": "100.2@Sent", "include_bodies": false })).await;
+    assert_eq!(ids_in(&r.text), ["100.1@Sent", "100.1@INBOX", "100.2@Sent", "100.1@Folders/Housing"], "{}", r.text);
+    assert!(!r.text.contains("Nobody came"));
+
+    let r = h.call("get_thread", json!({ "id": "100.1@Sent", "max_chars": 500, "strip_quoted": false })).await;
+    assert!(r.text.contains("> There is damp"), "quotes kept when asked:\n{}", r.text);
+}
+
+#[tokio::test]
+async fn get_thread_on_a_message_with_no_links_returns_just_it() {
+    let h = fake().await;
+    let r = h.call("get_thread", json!({ "id": "100.1@Labels/Promo" })).await;
+    assert!(r.is_error, "a Spam message reached through a label is refused");
+    let lone = with_boxes(
+        vec![mb("INBOX", &[], vec![m(1, b"From: a@x.com\r\nSubject: Lone\r\n\r\nHello\r\n".to_vec())])],
+        Decision::Denied,
+    )
+    .await;
+    let r = lone.call("get_thread", json!({ "id": "100.1@INBOX" })).await;
+    assert!(r.text.contains("this message is the whole conversation") && r.text.contains("Hello"), "{}", r.text);
+}
+
+#[tokio::test]
+async fn read_message_continues_from_an_offset_and_can_strip_quotes() {
+    let body = format!("{}\n\nOn Mon, Ada wrote:\n> old", "x".repeat(800));
+    let h = with_boxes(vec![mb("INBOX", &[], vec![m(1, plain("long@x", "a@x.com", "Long", "Mon, 14 Dec 2026 10:00:00 +0000", &body))])], Decision::Denied).await;
+    let first = h.call("read_message", json!({ "id": "100.1@INBOX", "max_chars": 500 })).await;
+    assert!(first.text.contains("call again with offset=500"), "{}", first.text);
+    let rest = h.call("read_message", json!({ "id": "100.1@INBOX", "offset": 500 })).await;
+    assert!(rest.text.contains("> old") && rest.text.contains("showing characters 500-"), "{}", rest.text);
+    let stripped = h.call("read_message", json!({ "id": "100.1@INBOX", "strip_quoted": true })).await;
+    assert!(!stripped.text.contains("> old") && stripped.text.contains("quoted history and signature removed"), "{}", stripped.text);
+}
+
+const PROTON_PASS: &str = "mail.protonmail.ch; dmarc=pass (p=quarantine dis=none) header.from=housing.org";
+
+#[tokio::test]
+async fn save_all_from_a_verified_sender_skips_later_dialogs_only_for_them() {
+    let h = with_boxes(
+        vec![mb("INBOX", &[], vec![
+            m(1, verified_with_pdf("a@housing.org", "repairs@housing.org", PROTON_PASS)),
+            m(2, verified_with_pdf("b@housing.org", "repairs@housing.org", PROTON_PASS)),
+            m(3, with_pdf("c@vendor.example")),
+        ])],
+        Decision::ApprovedSender,
+    )
+    .await;
+    let first = h.call("save_attachment", json!({ "id": "100.1@INBOX", "index": 0 })).await;
+    assert!(first.text.contains("all later attachments from repairs@housing.org"), "{}", first.text);
+    assert_eq!(h.approver.asked.lock().unwrap()[0].verified_sender.as_deref(), Some("repairs@housing.org"));
+
+    let second = h.call("save_attachment", json!({ "id": "100.2@INBOX", "index": 0 })).await;
+    assert!(second.text.contains("Saved without asking"), "{}", second.text);
+    assert_eq!(h.approver.asked.lock().unwrap().len(), 1, "no second dialog");
+
+    let other = h.call("save_attachment", json!({ "id": "100.3@INBOX", "index": 0 })).await;
+    assert!(other.text.contains("The user approved this download."), "{}", other.text);
+    let asked = h.approver.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "other senders still need a dialog");
+    assert_eq!(asked[1].verified_sender, None, "and aren't offered Save All");
+    assert_eq!(std::fs::read_dir(h.downloads.path()).unwrap().count(), 3);
+}
+
+#[tokio::test]
+async fn forged_or_failed_authentication_never_unlocks_save_all() {
+    let forged = "mx.evil.test; dmarc=pass header.from=housing.org";
+    let failed = "mail.protonmail.ch; dmarc=fail header.from=housing.org";
+    let h = with_boxes(
+        vec![mb("INBOX", &[], vec![
+            m(1, verified_with_pdf("a@x", "repairs@housing.org", forged)),
+            m(2, verified_with_pdf("b@x", "repairs@housing.org", failed)),
+        ])],
+        Decision::ApprovedSender,
+    )
+    .await;
+    for _ in 0..2 {
+        for id in ["100.1@INBOX", "100.2@INBOX"] {
+            h.call("save_attachment", json!({ "id": id, "index": 0 })).await;
+        }
+    }
+    let asked = h.approver.asked.lock().unwrap();
+    assert_eq!(asked.len(), 4, "every save asked");
+    assert!(asked.iter().all(|a| a.verified_sender.is_none()));
 }
